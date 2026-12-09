@@ -84,12 +84,12 @@ When nil, disable sidenotes and use centered single-column margins."
   :group 'org-tufte)
 
 (defface org-tufte-sidenote
-  '((t :inherit shadow))
+  '((t))
   "Face for sidenote body text in the right margin."
   :group 'org-tufte)
 
 (defface org-tufte-sidenote-number
-  '((t :inherit (bold shadow)))
+  '((t :inherit org-footnote))
   "Face for sidenote numbers in the right margin."
   :group 'org-tufte)
 
@@ -186,11 +186,87 @@ single-column layout."
          :mode 'collapsed :avail avail :left left :prose c-prose
          :gutter 0 :sidenote 0 :right-margin (- c-outer left) :fullwidth c-prose)))))
 
-(defun org-tufte--format-sidenote-body (raw)
-  "Format RAW Org footnote text by collapsing links and whitespace."
-  (string-trim
-   (replace-regexp-in-string "[ \t\n\r]+" " "
-                             (org-link-display-format (or raw "")))))
+(defun org-tufte--strip-face (face target)
+  "Remove face symbol TARGET from FACE specification."
+  (cond
+   ((or (null face) (null target)) face)
+   ((eq face target) nil)
+   ((and (consp face) (not (keywordp (car face))))
+    (let ((rem (delq nil (mapcar (lambda (f) (org-tufte--strip-face f target)) face))))
+      (cond ((null rem) nil)
+            ((null (cdr rem)) (car rem))
+            (t rem))))
+   (t face)))
+
+(defun org-tufte--uniform-face (str beg end)
+  "Return the single `face' property shared across [BEG, END) in STR, or nil."
+  (when (< beg end)
+    (let ((face (get-text-property beg 'face str)))
+      (when (and face
+                 (= (or (next-single-property-change beg 'face str end) end) end))
+        face))))
+
+(defun org-tufte--format-sidenote-body (raw &optional strip-face)
+  "Format RAW Org footnote text by collapsing links and whitespace.
+Preserve visible text faces while stripping buffer-only text properties.
+When STRIP-FACE is non-nil, remove that face symbol from extracted spans."
+  (let* ((linked (org-link-display-format (or raw "")))
+         (len (length linked))
+         (pos 0)
+         parts)
+    (while (< pos len)
+      (cond
+       ((and (get-text-property pos 'org-emphasis linked)
+             (get-text-property pos 'invisible linked))
+        (setq pos (1+ pos)))
+       ((when-let* ((comp (find-composition pos len linked t)))
+          (when (= (car comp) pos)
+            (let* ((c (nth 2 comp))
+                   (text (cond ((stringp c) c)
+                               ((or (vectorp c) (listp c))
+                                (concat (cl-remove-if-not #'characterp c)))
+                               (t "")))
+                   (face (org-tufte--strip-face
+                          (or (get-text-property pos 'face linked)
+                              (get-text-property pos 'font-lock-face linked))
+                          strip-face)))
+              (unless (string-empty-p text)
+                (push (if face (propertize text 'face face) text) parts))
+              (setq pos (min len (max (1+ pos) (cadr comp))))
+              t))))
+       ((let ((disp (get-text-property pos 'display linked)))
+          (when (stringp disp)
+            (let* ((next (or (next-single-property-change pos 'display linked len) len))
+                   (face (org-tufte--strip-face
+                          (or (get-text-property 0 'face disp)
+                              (get-text-property pos 'face linked)
+                              (get-text-property pos 'font-lock-face linked))
+                          strip-face))
+                   (text (substring-no-properties disp)))
+              (unless (string-empty-p text)
+                (push (if face (propertize text 'face face) text) parts))
+              (setq pos (min len (max (1+ pos) next)))
+              t))))
+       (t
+        (let* ((next (or (next-property-change pos linked len) len))
+               (comp (find-composition pos next linked t))
+               (seg-end (if (and comp (> (car comp) pos)) (min next (car comp)) next))
+               (face (org-tufte--strip-face
+                      (or (get-text-property pos 'face linked)
+                          (get-text-property pos 'font-lock-face linked))
+                      strip-face))
+               (text (substring-no-properties linked pos seg-end)))
+          (push (if face (propertize text 'face face) text) parts)
+          (setq pos (max (1+ pos) seg-end))))))
+    (let ((sanitized (apply #'concat (nreverse parts))))
+      (string-trim
+       (replace-regexp-in-string
+        "[ \t\n\r]+"
+        (lambda (m)
+          (if-let* ((f (org-tufte--uniform-face m 0 (length m))))
+              (propertize " " 'face f)
+            " "))
+        sanitized t t)))))
 
 (defun org-tufte--ref-prefix (label)
   "Return the margin prefix string for footnote LABEL (or nil if anonymous).
@@ -222,13 +298,22 @@ ellipsis when longer."
         lines)
     (when (and (stringp text) (> width 0) (> limit 0))
       (dolist (para (split-string text "\n"))
-        (let ((cur "")
+        (let ((pos 0)
+              (plen (length para))
+              (cur "")
               (cur-w 0))
-          (dolist (word (split-string para "[ \t]+" t))
-            (let ((word-w (string-width word)))
+          (while (and (< pos plen) (string-match "[^ \t]+" para pos))
+            (let* ((wb (match-beginning 0))
+                   (we (match-end 0))
+                   (word (substring para wb we))
+                   (sep (if-let* ((f (org-tufte--uniform-face para pos wb)))
+                            (propertize " " 'face f)
+                          " "))
+                   (word-w (string-width word)))
+              (setq pos we)
               (cond
                ((and (> cur-w 0) (<= (+ cur-w 1 word-w) width))
-                (setq cur (concat cur " " word) cur-w (+ cur-w 1 word-w)))
+                (setq cur (concat cur sep word) cur-w (+ cur-w 1 word-w)))
                ((<= word-w width)
                 (when (> cur-w 0) (push cur lines))
                 (setq cur word cur-w word-w))
@@ -236,7 +321,7 @@ ellipsis when longer."
                 (when (> cur-w 0)
                   (let ((cut (org-tufte--take-width-prefix word (- width cur-w 1))))
                     (if (> cut 0)
-                        (progn (push (concat cur " " (substring word 0 cut)) lines)
+                        (progn (push (concat cur sep (substring word 0 cut)) lines)
                                (setq word (substring word cut)))
                       (push cur lines))))
                 (while (> (string-width word) width)
@@ -392,14 +477,19 @@ Return `(DEF-SPANS . REFS)'."
       (let ((elem (org-tufte--element-at (match-beginning 0))))
         (when (eq (org-element-type elem) 'footnote-definition)
           (let* ((label (org-element-property :label elem))
-                 (el-end (org-element-property :end elem))
-                 (raw (if-let* ((cb (org-element-property :contents-begin elem))
-                                (ce (org-element-property :contents-end elem)))
-                          (buffer-substring-no-properties cb ce)
-                        "")))
+                 (el-beg (org-element-property :begin elem))
+                 (el-end (org-element-property :end elem)))
             (when (and label (not (gethash label defs)))
-              (puthash label (org-tufte--format-sidenote-body raw) defs))
-            (push (cons (org-element-property :begin elem) el-end) def-spans)
+              (let ((raw (if-let* ((cb (org-element-property :contents-begin elem))
+                                   (ce (org-element-property :contents-end elem)))
+                             (progn
+                               (save-excursion
+                                 (save-match-data
+                                   (font-lock-ensure el-beg ce)))
+                               (buffer-substring cb ce))
+                           "")))
+                (puthash label (org-tufte--format-sidenote-body raw) defs)))
+            (push (cons el-beg el-end) def-spans)
             (goto-char (max (point) el-end))))))
     (goto-char (point-min))
     (while (re-search-forward org-footnote-re nil t)
@@ -431,9 +521,14 @@ Return `(DEF-SPANS . REFS)'."
                  (inline-p
                   (let ((raw (if-let* ((cb (org-element-property :contents-begin ctx))
                                        (ce (org-element-property :contents-end ctx)))
-                                 (buffer-substring-no-properties cb ce)
+                                 (progn
+                                   (save-excursion
+                                     (save-match-data
+                                       (font-lock-ensure (org-element-property :begin ctx)
+                                                         (org-element-property :end ctx))))
+                                   (buffer-substring cb ce))
                                "")))
-                    (setq body (org-tufte--format-sidenote-body raw))
+                    (setq body (org-tufte--format-sidenote-body raw 'org-footnote))
                     (when label
                       (puthash label t seen)
                       (unless (gethash label defs) (puthash label body defs)))))
@@ -893,7 +988,12 @@ LAYOUT supplies column geometry; WIN-START and WIN-END bound overlays."
                      (wrapped (org-tufte--wrap-text full side-w)))
                 (when wrapped
                   (let ((styled (mapcar (lambda (l)
-                                          (propertize l 'face '(org-tufte-sidenote default)))
+                                          (let ((copy (copy-sequence l)))
+                                            (add-face-text-property 0 (length copy)
+                                                                    'org-tufte-sidenote t copy)
+                                            (add-face-text-property 0 (length copy)
+                                                                    'default t copy)
+                                            copy))
                                         wrapped)))
                     (add-face-text-property 0 (min (length prefix) (length (car styled)))
                                             'org-tufte-sidenote-number nil (car styled))

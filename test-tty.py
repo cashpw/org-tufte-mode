@@ -4,6 +4,7 @@
 import fcntl
 import os
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -642,6 +643,54 @@ ELISP_TESTS = r"""
                       (format "left=%d" left)))
         (kill-buffer buf))
 
+      ;; 12. Sidenotes preserve Org faces (links, emphasis) without shadow/bold defaults.
+      (let ((buf (generate-new-buffer "*tty-12*"))
+            (win (selected-window)))
+        (switch-to-buffer buf)
+        (insert
+         (concat
+          "Body with formatted note.[fn:1]\n"
+          "Line two.\nLine three.\n"
+          "Inline note.[fn:inl:plain *emph* [[https://example.com][INLINE_LINK]]]\n"
+          "Line five.\n\n"
+          "* Footnotes\n\n"
+          "[fn:1] Plain *BOLD_NOTE* and [[https://example.com][HELPFUL_REF link]] end.\n"))
+        (org-mode)
+        (font-lock-ensure)
+        (goto-char (point-min))
+        (org-tufte-mode 1)
+        (redisplay t)
+        (let* ((r0 (tty-right-margin-text win 0))
+               (r1 (tty-right-margin-text win 1))
+               (r3 (tty-right-margin-text win 3))
+               (r01 (concat (or r0 "") " " (or r1 "")))
+               (bold-pos (and r0 (string-search "*BOLD_NOTE*" r0)))
+               (link-pos (string-search "HELPFUL_REF" r01))
+               (inl-emph (and r3 (string-search "*emph*" r3)))
+               (inl-link (and r3 (string-search "INLINE_LINK" r3))))
+          (tty-assert "12a-sidenote-preserves-bold-and-link-faces"
+                      (and r0 bold-pos link-pos
+                           (equal (get-text-property 0 'face r0)
+                                  '(org-tufte-sidenote-number org-tufte-sidenote default))
+                           (equal (get-text-property bold-pos 'face r0)
+                                  '(bold org-tufte-sidenote default))
+                           (let ((src (if (string-search "HELPFUL_REF" r0) r0 r1)))
+                             (equal (get-text-property (string-search "HELPFUL_REF" src)
+                                                       'face src)
+                                    '(org-link org-tufte-sidenote default))))
+                      (format "r0=%S r1=%S" r0 r1))
+          (tty-assert "12b-inline-sidenote-strips-org-footnote-keeps-inner"
+                      (and r3 inl-emph inl-link
+                           (equal (get-text-property (string-search "plain" r3) 'face r3)
+                                  '(org-tufte-sidenote default))
+                           (equal (get-text-property inl-emph 'face r3)
+                                  '(bold org-tufte-sidenote default))
+                           (equal (get-text-property inl-link 'face r3)
+                                  '(org-link org-tufte-sidenote default)))
+                      (format "r3=%S" r3)))
+        (org-tufte-mode -1)
+        (kill-buffer buf))
+
       (tty-log "SUMMARY failures=%d\n" tty-test-failures)
       (kill-emacs (if (= tty-test-failures 0) 0 1)))
   (error
@@ -737,10 +786,13 @@ def main() -> int:
         print("FAIL 10c-tty-no-underline-bleed (NO_UL_BLEED_NOTE missing from PTY stream)")
         return 1
     ul_seg = tty_screen[max(0, ul_idx - 60):ul_idx + len("NO_UL_BLEED_NOTE")]
-    # After the wrapped link's reset before gutter spaces, no SGR underline (4m / ;4m) may appear.
+    # Gutter spaces before `3.' and note body after `3.' must not inherit link underline.
     link_end = ul_seg.find("right ")
     tail_seg = ul_seg[link_end + len("right "):] if link_end >= 0 else ul_seg
-    if "\x1b[4m" in tail_seg or ";4m" in tail_seg:
+    lbl_idx = tail_seg.find("3.")
+    gutter_seg = re.sub(r"(?:\x1b\[[0-9;]*m)+$", "", tail_seg[:lbl_idx]) if lbl_idx >= 0 else tail_seg
+    body_seg = tail_seg[lbl_idx + len("3."):] if lbl_idx >= 0 else tail_seg
+    if "\x1b[4m" in gutter_seg or ";4m" in gutter_seg or "\x1b[4m" in body_seg or ";4m" in body_seg:
         print(f"FAIL 10c-tty-no-underline-bleed (underline SGR bled into margin: {tail_seg!r})")
         return 1
     print("PASS 10c-tty-no-underline-bleed")
@@ -754,6 +806,15 @@ def main() -> int:
         print(f"FAIL 11c-tty-wrap-space-not-underlined (trailing space still underlined: {after_tok!r})")
         return 1
     print("PASS 11c-tty-wrap-space-not-underlined")
+    ref_idx = tty_screen.find("HELPFUL_REF")
+    if ref_idx < 0:
+        print("FAIL 12c-tty-sidenote-link-underlined (HELPFUL_REF missing from PTY stream)")
+        return 1
+    ref_pre = tty_screen[max(0, ref_idx - 32):ref_idx]
+    if "\x1b[4m" not in ref_pre and ";4m" not in ref_pre:
+        print(f"FAIL 12c-tty-sidenote-link-underlined (missing underline SGR before link: {ref_pre!r})")
+        return 1
+    print("PASS 12c-tty-sidenote-link-underlined")
     if "SUMMARY failures=0" not in output or proc.returncode != 0:
         return 1
     return 0

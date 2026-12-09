@@ -56,10 +56,10 @@ Toggle in any Org buffer with `M-x org-tufte-mode`.
 | `org-tufte-fold-footnotes` | `t` | Fold `* Footnotes` while point is outside it. |
 | `org-tufte-fullwidth-class` | `"fullwidth"` | `#+attr_html: :class` token for full-width blocks, or `nil`. |
 
-Faces:
+Faces (footnote body text keeps its native Org faces):
 
-- `org-tufte-sidenote` (inherits `shadow`): sidenote text in the right margin.
-- `org-tufte-sidenote-number` (inherits `bold` and `shadow`): leading sidenote label in the right margin.
+- `org-tufte-sidenote`: optional base face for sidenote text in the right margin (unstyled by default).
+- `org-tufte-sidenote-number` (inherits `org-footnote`): leading sidenote label in the right margin.
 
 ## Development
 

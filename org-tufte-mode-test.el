@@ -763,5 +763,97 @@
       (should-not (org-tufte--at-visible-eob-p eol1))
       (should (org-tufte--at-visible-eob-p eol2)))))
 
+(ert-deftest org-tufte-test-sidenote-face-defaults ()
+  "Verify sidenote body is unstyled and labels inherit `org-footnote'."
+  (should (equal (get 'org-tufte-sidenote 'face-defface-spec) '((t))))
+  (should (equal (get 'org-tufte-sidenote-number 'face-defface-spec)
+                 '((t :inherit org-footnote))))
+  (should (eq (face-attribute 'org-tufte-sidenote :inherit) 'unspecified))
+  (should (eq (face-attribute 'org-tufte-sidenote :foreground) 'unspecified))
+  (should (eq (face-attribute 'org-tufte-sidenote-number :inherit) 'org-footnote)))
+
+(ert-deftest org-tufte-test-sidenote-preserves-org-faces ()
+  "Verify footnotes keep Org faces, strip non-face props, and clean inline notes."
+  (ert-with-test-buffer (:name "fn-faces")
+    (insert
+     (concat
+      "* Post\n"
+      "Body[fn:1] and [fn:inl:inline *bold* [[https://x.com][two words]]] "
+      "and [fn::anon /ital/.].\n\n"
+      "* Footnotes\n\n"
+      "[fn:1] Plain *bold* /italic/ ~code~ =verb= "
+      "[[https://example.com][My Link]] and "
+      "[[https://example.com][My *Bold* Link]] \\rightarrow end.\n"))
+    (let ((org-pretty-entities t))
+      (org-mode)
+      (let* ((doc (org-tufte--ensure-doc-cache))
+             (refs (org-tufte--doc-refs doc))
+             (b0 (org-tufte--ref-body (nth 0 refs)))
+             (b1 (org-tufte--ref-body (nth 1 refs)))
+             (b2 (org-tufte--ref-body (nth 2 refs))))
+        (should (equal b0 "Plain *bold* /italic/ ~code~ =verb= My Link and My *Bold* Link → end."))
+        ;; Plain text carries no face; Org emphasis and links keep native faces.
+        (should (null (get-text-property 0 'face b0)))
+        (should (equal (get-text-property (string-search "*bold*" b0) 'face b0) '(bold)))
+        (should (equal (get-text-property (string-search "/italic/" b0) 'face b0) '(italic)))
+        (should (equal (get-text-property (string-search "~code~" b0) 'face b0) '(org-code)))
+        (should (equal (get-text-property (string-search "=verb=" b0) 'face b0) '(org-verbatim)))
+        (let ((ml (string-search "My Link" b0)))
+          (should (eq (get-text-property ml 'face b0) 'org-link))
+          ;; Space inside a multi-word link keeps org-link for continuous underline.
+          (should (eq (get-text-property (+ ml 2) 'face b0) 'org-link))
+          (should (eq (get-text-property (+ ml 3) 'face b0) 'org-link))
+          ;; Buffer-only link properties are stripped.
+          (should-not (get-text-property ml 'keymap b0))
+          (should-not (get-text-property ml 'mouse-face b0))
+          (should-not (get-text-property ml 'help-echo b0))
+          (should-not (get-text-property ml 'invisible b0)))
+        (let ((bl (string-search "*Bold*" b0)))
+          (should (equal (get-text-property bl 'face b0) '(bold org-link))))
+        ;; Inline and anonymous footnotes strip enclosing org-footnote while keeping inner faces.
+        (should (equal b1 "inline *bold* two words"))
+        (should (null (get-text-property 0 'face b1)))
+        (should (eq (get-text-property (string-search "*bold*" b1) 'face b1) 'bold))
+        (let ((tw (string-search "two words" b1)))
+          (should (eq (get-text-property tw 'face b1) 'org-link))
+          (should (eq (get-text-property (+ tw 3) 'face b1) 'org-link)))
+        (should (equal b2 "anon /ital/."))
+        (should (null (get-text-property 0 'face b2)))
+        (should (eq (get-text-property (string-search "/ital/" b2) 'face b2) 'italic)))))
+  ;; Hidden emphasis markers are dropped when org-hide-emphasis-markers is non-nil.
+  (ert-with-test-buffer (:name "fn-hide-markers")
+    (insert "* Post\nBody[fn:1].\n\n* Footnotes\n\n[fn:1] See *bold* and ~code~.\n")
+    (let ((org-hide-emphasis-markers t))
+      (org-mode)
+      (let* ((doc (org-tufte--ensure-doc-cache))
+             (body (org-tufte--ref-body (car (org-tufte--doc-refs doc)))))
+        (should (equal body "See bold and code."))
+        (should (equal (get-text-property (string-search "bold" body) 'face body) '(bold)))
+        (should (equal (get-text-property (string-search "code" body) 'face body) '(org-code)))))))
+
+(ert-deftest org-tufte-test-wrap-text-preserves-faces ()
+  "Verify wrapping keeps faces across inline spaces and drops them at line breaks."
+  (let* ((text (concat "1. See "
+                       (propertize "helpful reference" 'face 'org-link)
+                       " here."))
+         (one-line (org-tufte--wrap-text text 40))
+         (wrapped (org-tufte--wrap-text text 16)))
+    (should (= (length one-line) 1))
+    (let* ((l (car one-line))
+           (hb (string-search "helpful" l)))
+      (should (null (get-text-property (1- hb) 'face l)))
+      (should (eq (get-text-property hb 'face l) 'org-link))
+      (should (eq (get-text-property (+ hb 7) 'face l) 'org-link))
+      (should (eq (get-text-property (+ hb 8) 'face l) 'org-link)))
+    (should (= (length wrapped) 2))
+    (should (equal (nth 0 wrapped) "1. See helpful"))
+    (should (equal (nth 1 wrapped) "reference here."))
+    (should (eq (get-text-property (string-search "helpful" (nth 0 wrapped))
+                                   'face (nth 0 wrapped))
+                'org-link))
+    (should (eq (get-text-property 0 'face (nth 1 wrapped)) 'org-link))
+    (should (null (get-text-property (string-search "here." (nth 1 wrapped))
+                                     'face (nth 1 wrapped))))))
+
 (provide 'org-tufte-mode-test)
 ;;; org-tufte-mode-test.el ends here
